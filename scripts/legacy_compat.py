@@ -1,6 +1,7 @@
 """Rebase portal inputs before Hugo/contract export; never edit signed output."""
 import argparse
 import hashlib
+from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
@@ -37,6 +38,64 @@ def rebase(source):
     if OLD not in (source / "hugo.yaml").read_text(encoding="utf-8"):
         raise ValueError("Hugo does not declare the legacy base")
     print(f"Rebased {changed} tracked source files in the build checkout")
+
+
+class ArticleHead(HTMLParser):
+    """Locate actual canonical tags, not strings inside comments or scripts."""
+
+    def __init__(self, markup):
+        super().__init__()
+        self.line_starts = [0, *(m.end() for m in re.finditer("\n", markup))]
+        self.canonicals = []
+        self.feed(markup)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "link" and "canonical" in (attrs.get("rel") or "").lower().split():
+            line, col = self.getpos()
+            self.canonicals.append((self.line_starts[line - 1] + col,
+                                    self.get_starttag_text(), attrs.get("href")))
+
+
+def prefer_portal_articles(public):
+    # Hugo's sitemap is generated before legacy assembly, from the exact
+    # Portal source revision used for this build. Limit the mapping to its
+    # single-segment article routes; never guess from loose files or aliases.
+    sitemap = ET.parse(public / "sitemap.xml")
+    sitemap_url = re.compile(re.escape(OLD) + r"(posts/[A-Za-z0-9._%~-]+/)")
+    changed = 0
+    for url in sitemap.findall("./{*}url/{*}loc"):
+        match = sitemap_url.fullmatch(url.text or "")
+        if not match or match[1] in {"posts/./", "posts/../"}:
+            continue
+        route = match[1]
+        page = public / route / "index.html"
+        if not page.is_file():
+            raise ValueError(f"Article listed in sitemap without an HTML file: {route}")
+        markup = page.read_bytes().decode("utf-8")
+        head, end, body = markup.partition("</head>")
+        if not end:
+            raise ValueError(f"Missing HTML head for {route}")
+        canonicals = ArticleHead(head).canonicals
+        if len(canonicals) != 1:
+            raise ValueError(f"Expected one article canonical for {route}")
+        position, tag, href = canonicals[0]
+        old_url = OLD + route
+        if (href or "").strip() != old_url:
+            # Preserve pre-existing explicit canonical destinations.
+            continue
+        if tag.count(old_url) != 1:
+            raise ValueError(f"Could not safely replace canonical for {route}")
+        fixed_tag = tag.replace(old_url, NEW + route, 1)
+        fixed_head = head[:position] + fixed_tag + head[position + len(tag):]
+        if [(tag_href or "").strip() for _, _, tag_href in ArticleHead(fixed_head).canonicals] != [NEW + route]:
+            raise ValueError(f"Canonical verification failed for {route}")
+        page.write_bytes((fixed_head + end + body).encode("utf-8"))
+        changed += 1
+    if not changed:
+        raise ValueError("No legacy article canonicals were updated")
+    print(f"Pointed {changed} legacy article canonicals to the Portal")
+
 
 
 def verify(public):
@@ -98,6 +157,8 @@ def main():
     if args.action == "rebase":
         rebase(args.path)
     else:
+        if args.action == "assemble":
+            prefer_portal_articles(args.path)
         verify(args.path)
         if args.action == "assemble":
             root = Path(__file__).resolve().parents[1]
